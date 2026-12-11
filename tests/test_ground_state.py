@@ -1,15 +1,19 @@
 import contextlib
 import io
+import math
 import os
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
 
-sys.path.append('.')
+# Resolve the repository root from this file rather than the working
+# directory, so the suite imports the same package wherever it is run from.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.library.ground_state import GroundState
 from src.library.ground_state_cylindrical import CylindricalGroundState
@@ -325,8 +329,75 @@ class _StubSystem:
         self.uext = types.SimpleNamespace(potential=potential)
 
 
-class TestCartesianConvergence(unittest.TestCase):
+# Iteration cap for runs that are expected to converge. The slowest fixture
+# below needs about a thousand iterations, so this leaves a wide margin while
+# making a broken solver fail in seconds instead of running to the 200000
+# default.
+_CONVERGENCE_CAP = 20000
+
+
+def _assert_converged(test, log):
+    """Fail if the solver stopped on the iteration cap rather than converging."""
+    test.assertNotIn("did not converge", log,
+                     msg="solver hit the iteration cap instead of converging")
+
+
+def _thomas_fermi_mu(u):
+    """mu_TF as the solvers compute it for their seed."""
+    return 0.5 * (15.0 / (4.0 * math.pi) * u) ** (2.0 / 5.0)
+
+
+def _frozen_step(residual):
+    """A stand-in steepest_descent whose energy never changes.
+
+    It returns the state untouched with a constant energy and the given
+    residual, so the driver's stopping logic can be tested on its own: the
+    relative energy change is exactly zero from the first iteration on, and
+    only the residual decides whether that stop counts as converged.
+    """
+    def step(psi, *args, **kwargs):
+        scalar = lambda value: torch.tensor(value, dtype=torch.float64)
+        return psi, scalar(1.0), scalar(residual), scalar(1.0)
+    return staticmethod(step)
+
+
+class _StoppingCriteriaTests:
+    """Driver-level checks shared by both geometries.
+
+    A subclass supplies solver_class, _solve and _system. The stand-in step
+    from _frozen_step isolates the loop from the physics, which is what makes
+    a stall with a large residual reproducible: a real descent only gets there
+    through a bug or a non-Hermitian potential.
+    """
+
+    def test_stalling_with_a_large_residual_is_reported_as_not_converged(self):
+        """An energy that stops changing is not proof of convergence.
+
+        The loop stops when the relative energy change is exactly zero, but
+        if the residual is still above the 1e-5 target the state is not an
+        eigenstate, and the run must say so the way the iteration cap does.
+        Before this was reported, a solver that never subtracted mu from the
+        residual stopped here silently and passed every convergence test.
+        """
+        with mock.patch.object(self.solver_class, "steepest_descent", _frozen_step(1.0)):
+            _, log = self._solve(self._system(self.harmonic))
+        self.assertIn("did not converge", log)
+
+    def test_meeting_the_residual_target_is_reported_as_converged(self):
+        """A residual below 1e-5 is convergence, even when the energy is flat too.
+
+        The guard against over-reporting: both stopping conditions hold on the
+        first iteration here, and the residual must take precedence.
+        """
+        with mock.patch.object(self.solver_class, "steepest_descent", _frozen_step(1e-8)):
+            _, log = self._solve(self._system(self.harmonic))
+        _assert_converged(self, log)
+
+
+class TestCartesianConvergence(_StoppingCriteriaTests, unittest.TestCase):
     """End-to-end behaviour of GroundState.find_ground_state."""
+
+    solver_class = GroundState
 
     @classmethod
     def setUpClass(cls):
@@ -351,41 +422,77 @@ class TestCartesianConvergence(unittest.TestCase):
         return _StubSystem(params, potential)
 
     def _solve(self, system, **kwargs):
-        target = os.path.join(tempfile.gettempdir(), "_gs_test.dat")
-        try:
+        kwargs.setdefault("max_iterations", _CONVERGENCE_CAP)
+        # A private directory per call, so parallel or overlapping runs never
+        # share the output file.
+        with tempfile.TemporaryDirectory() as tmp:
             with contextlib.redirect_stdout(io.StringIO()) as captured:
-                psi = GroundState.find_ground_state({}, system, target, 'cpu', **kwargs)
-            return psi, captured.getvalue()
-        finally:
-            if os.path.exists(target):
-                os.remove(target)
+                psi = GroundState.find_ground_state(
+                    {}, system, os.path.join(tmp, "ground_state.dat"), 'cpu', **kwargs)
+        return psi, captured.getvalue()
+
+    def _energy(self, psi, potential, u):
+        return gpe.calculate_energy_allocation(
+            psi, potential, (self.p1, self.p2, self.p3), self.d_x, u=u)
 
     def test_converges_to_the_analytic_ground_state_energy(self):
-        """The solver reaches E = 3/2 hbar*omega_ho for a non-interacting isotropic trap.
+        """The descent reaches E = (w_x + w_y + w_z)/2 = 2 in an anisotropic trap.
 
-        That is the exact 3-D harmonic-oscillator ground-state energy, so this is a
-        value check rather than a self-consistency one; three decimal places is
-        what the 32-point grid supports.
+        w_z = 2 is chosen so that the fallback seed exp(-(V - V_min)) is not
+        already the answer. In an isotropic w = 1 trap it is the exact ground
+        state, the solver stops after one iteration, and the check would pass
+        whether or not the descent works. The seed's own energy (2.25) is
+        checked first, so the fixture cannot drift back to that case unnoticed.
+        Three decimal places is what the 24-point grid supports.
         """
-        psi, _ = self._solve(self._system(self.harmonic))
-        energies = gpe.calculate_energy_allocation(
-            psi, self.harmonic, (self.p1, self.p2, self.p3), self.d_x, u=0.0)
-        self.assertAlmostEqual(float(energies['E_total'].real), 1.5, places=3)
+        anisotropic = 0.5 * (self.gx ** 2 + self.gy ** 2 + 4.0 * self.gz ** 2)
+        seed = gpe.normalize(
+            torch.exp(-(anisotropic - anisotropic.min())).to(torch.cdouble), self.d_x)
+        self.assertGreater(float(self._energy(seed, anisotropic, 0.0)['E_total'].real) - 2.0, 0.1,
+                           msg="fixture: the seed must not already be the ground state")
+
+        psi, log = self._solve(self._system(anisotropic))
+        _assert_converged(self, log)
+        self.assertAlmostEqual(float(self._energy(psi, anisotropic, 0.0)['E_total'].real),
+                               2.0, places=3)
+
+    def test_interacting_ground_state_satisfies_the_virial_theorem(self):
+        """With u > 0 the converged state obeys 2 E_kin - 2 E_pot + 3 E_int = 0.
+
+        The virial identity holds for any stationary state of a harmonic trap
+        with contact interactions, so it checks the outcome of a descent with
+        real work to do (a few hundred iterations from the Thomas-Fermi seed)
+        without needing a closed-form answer. The energies come from the
+        gradient form in calculate_energy_allocation, not from the solver's own
+        operator. On this grid a correct solver leaves a residual of about
+        0.4 % of E, while a missing update step or a wrong kinetic prefactor
+        leaves 20 % or more.
+        """
+        u = 50.0
+        psi, log = self._solve(self._system(self.harmonic, u=u))
+        _assert_converged(self, log)
+        energies = self._energy(psi, self.harmonic, u)
+        virial = 2 * energies['e_kin'] - 2 * energies['e_pot'] + 3 * energies['e_int']
+        self.assertLess(abs(float(virial.real)) / float(energies['E_total'].real), 1e-2)
 
     def test_result_is_normalised(self):
         """The returned state is normalised with the volume element included.
 
         Every energy computed from it divides by this norm implicitly, so a state
-        that came back unnormalised would shift all of them together.
+        that came back unnormalised would shift all of them together. u = 50 makes
+        the descent run for a few hundred steps, so the norm being checked is the
+        one the update loop maintains, not just the seed's.
         """
-        psi, _ = self._solve(self._system(self.harmonic))
+        psi, log = self._solve(self._system(self.harmonic, u=50.0))
+        _assert_converged(self, log)
         self.assertAlmostEqual(float(self.d_x * torch.sum(torch.abs(psi) ** 2)), 1.0, places=10)
 
     def test_negative_chemical_potential_still_converges(self):
         """Regression: taking |μ| instead of Re(μ) inverted the descent for any
         trap with a negative energy offset, so the residual grew without bound."""
         offset = self.harmonic - 8.0
-        psi, _ = self._solve(self._system(offset))
+        psi, log = self._solve(self._system(offset))
+        _assert_converged(self, log)
         mu = gpe.calculate_chemical_potential(
             psi, offset, 0.0, (self.p1, self.p2, self.p3), self.d_x)
         self.assertLess(mu, 0.0, msg="fixture should produce a negative mu")
@@ -412,7 +519,8 @@ class TestCartesianConvergence(unittest.TestCase):
     def test_interaction_strength_is_read_from_the_configuration(self):
         """u comes from the config rather than being re-derived from CONSTANTS."""
         weak, _ = self._solve(self._system(self.harmonic, u=0.0))
-        strong, _ = self._solve(self._system(self.harmonic, u=50.0))
+        strong, log = self._solve(self._system(self.harmonic, u=50.0))
+        _assert_converged(self, log)
         peak_weak = float(torch.abs(weak).max())
         peak_strong = float(torch.abs(strong).max())
         self.assertLess(peak_strong, peak_weak,
@@ -425,9 +533,25 @@ class TestCartesianConvergence(unittest.TestCase):
         self.assertTrue(bool(torch.all(torch.isfinite(torch.abs(psi)))))
 
     def test_seed_never_evaluates_a_negative_square_root(self):
-        """Clamping keeps NaNs out of the initial state entirely."""
-        deep = self.harmonic * 50.0
-        psi, _ = self._solve(self._system(deep), max_iterations=2)
+        """Clamping keeps NaNs out of the Thomas-Fermi seed.
+
+        u = 50 puts mu_TF inside the trap, so the profile is non-zero at the
+        centre and the square root's argument is negative over most of the box.
+        With u = 0 the profile would be empty and the Gaussian fallback would
+        replace it wholesale, discarding any NaNs before they could be seen, so
+        the two fixture assertions pin both conditions. Unclamped, the NaNs
+        survive normalisation and poison the very first step.
+        """
+        u = 50.0
+        mu_tf = _thomas_fermi_mu(u)
+        self.assertTrue(bool(torch.any(self.harmonic < mu_tf)),
+                        msg="fixture: the Thomas-Fermi profile must be non-empty")
+        self.assertTrue(bool(torch.any(self.harmonic > mu_tf)),
+                        msg="fixture: the square root's argument must go negative somewhere")
+        try:
+            psi, _ = self._solve(self._system(self.harmonic, u=u), max_iterations=2)
+        except FloatingPointError as exc:
+            self.fail(f"NaNs in the seed poisoned the descent: {exc}")
         self.assertFalse(bool(torch.any(torch.isnan(torch.abs(psi)))))
 
     def test_weak_interactions_do_not_produce_an_empty_seed(self):
@@ -439,30 +563,48 @@ class TestCartesianConvergence(unittest.TestCase):
         self.assertAlmostEqual(float(self.d_x * torch.sum(torch.abs(psi) ** 2)), 1.0, places=10)
 
     def test_non_interacting_seed_recovers_the_gaussian_ground_state(self):
-        """The fallback seed is exact for u = 0, so E must come out at 1.5."""
-        psi, _ = self._solve(self._system(self.harmonic, u=0.0))
-        energies = gpe.calculate_energy_allocation(
-            psi, self.harmonic, (self.p1, self.p2, self.p3), self.d_x, u=0.0)
-        self.assertAlmostEqual(float(energies['E_total'].real), 1.5, places=2)
+        """For u = 0 in an isotropic w = 1 trap the result is the analytic Gaussian.
 
-    def test_a_diverging_run_raises_instead_of_spinning(self):
-        """NaN compares False against every threshold, so the loop needs an
-        explicit check or it silently runs to the iteration cap."""
-        exploding = self.harmonic.clone()
-        exploding[0, 0, 0] = float('nan')
+        The fallback seed exp(-(V - V_min)) is the exact ground state here, as
+        find_ground_state's docstring claims, so the returned state must match
+        the normalised exp(-r^2/2) point by point (to 1e-5, against a peak of
+        0.42) with E = 3/2. The descent has nothing to do in this fixture,
+        which is why the convergence tests above use different ones.
+        """
+        psi, log = self._solve(self._system(self.harmonic, u=0.0))
+        _assert_converged(self, log)
+        gaussian = gpe.normalize(
+            torch.exp(-(self.gx ** 2 + self.gy ** 2 + self.gz ** 2) / 2).to(torch.cdouble),
+            self.d_x)
+        self.assertLess(float((torch.abs(psi) - torch.abs(gaussian)).abs().max()), 1e-5)
+        self.assertAlmostEqual(float(self._energy(psi, self.harmonic, 0.0)['E_total'].real),
+                               1.5, places=3)
+
+    def test_non_finite_energy_raises_instead_of_spinning(self):
+        """A NaN energy raises FloatingPointError rather than running to the cap.
+
+        NaN compares False against every threshold, so without an explicit check
+        the loop would spin to max_iterations and return garbage. The NaN is put
+        in the potential, which poisons the state from the first step: this pins
+        the guard, not the detection of a gradual divergence. The cap is 50 so
+        that a missing guard fails in well under a second instead of running for
+        minutes.
+        """
+        poisoned = self.harmonic.clone()
+        poisoned[0, 0, 0] = float('nan')
         with self.assertRaises(FloatingPointError):
-            self._solve(self._system(exploding, u=20.0))
+            self._solve(self._system(poisoned, u=20.0), max_iterations=50)
 
 
 class TestGroundStateSerialisation(unittest.TestCase):
     """write_psi / read_ground_state must be an exact round trip."""
 
     def setUp(self):
-        self.path = os.path.join(tempfile.gettempdir(), "_gs_roundtrip.dat")
-
-    def tearDown(self):
-        if os.path.exists(self.path):
-            os.remove(self.path)
+        # A private directory per test, so parallel or overlapping runs never
+        # share the file.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = os.path.join(tmp.name, "ground_state.dat")
 
     def test_round_trip_is_bit_exact(self):
         """Random complex data survives write then read unchanged.
@@ -609,8 +751,10 @@ class TestCylindricalKineticOperator(unittest.TestCase):
         self.assertAlmostEqual(operator, gradient, delta=5e-3)
 
 
-class TestCylindricalConvergence(unittest.TestCase):
+class TestCylindricalConvergence(_StoppingCriteriaTests, unittest.TestCase):
     """End-to-end behaviour of CylindricalGroundState.find_ground_state."""
+
+    solver_class = CylindricalGroundState
 
     @classmethod
     def setUpClass(cls):
@@ -630,15 +774,21 @@ class TestCylindricalConvergence(unittest.TestCase):
         return _StubSystem(params, potential)
 
     def _solve(self, system, **kwargs):
-        target = os.path.join(tempfile.gettempdir(), "_gs_cyl_test.dat")
-        try:
+        kwargs.setdefault("max_iterations", _CONVERGENCE_CAP)
+        # A private directory per call, so parallel or overlapping runs never
+        # share the output file.
+        with tempfile.TemporaryDirectory() as tmp:
             with contextlib.redirect_stdout(io.StringIO()) as captured:
                 psi = CylindricalGroundState.find_ground_state(
-                    {}, system, target, 'cpu', **kwargs)
-            return psi, captured.getvalue()
-        finally:
-            if os.path.exists(target):
-                os.remove(target)
+                    {}, system, os.path.join(tmp, "ground_state.dat"), 'cpu', **kwargs)
+        return psi, captured.getvalue()
+
+    @staticmethod
+    def _total_energy(psi, potential, grid):
+        """Gradient-form energy for u = 0, independent of apply_kinetic."""
+        r, kz, m_modes, dr, dphi, dz = grid
+        return float(cyl.calculate_energy_allocation(
+            psi, potential, r, dr, dphi, dz, kz, m_modes, u=0.0)['E_total'].real)
 
     def test_result_is_normalised_with_the_cylindrical_volume_element(self):
         """The converged state integrates to 1 under r dr dphi dz.
@@ -646,10 +796,59 @@ class TestCylindricalConvergence(unittest.TestCase):
         Normalising without the r weight leaves a state that looks fine on the grid
         but carries the wrong atom number.
         """
-        psi, _ = self._solve(self._system(self.harmonic))
+        psi, log = self._solve(self._system(self.harmonic))
+        _assert_converged(self, log)
         norm = float(torch.sum(torch.abs(psi) ** 2 * self.r.reshape(-1, 1, 1))
                      * (self.dr * self.dphi * self.dz))
         self.assertAlmostEqual(norm, 1.0, places=10)
+
+    def test_converges_to_the_analytic_ground_state_energy(self):
+        """The m = 0 channel reaches E = 3/2 in an isotropic w = 1 trap.
+
+        An axisymmetric state lives entirely in m = 0, so this pins the radial
+        operator that channel uses; a wrong one cannot be seen by the symmetry
+        test below. The energy is the gradient form, whose O(dr^2) radial
+        stencil lands at 1.489 on this grid. Giving the m = 0 channel the
+        |m| = 1 operator instead lands at 1.99.
+        """
+        psi, log = self._solve(self._system(self.harmonic))
+        _assert_converged(self, log)
+        grid = (self.r, self.kz, self.m_modes, self.dr, self.dphi, self.dz)
+        self.assertAlmostEqual(self._total_energy(psi, self.harmonic, grid), 1.5, delta=0.03)
+
+    def test_elliptical_trap_exercises_the_nonzero_azimuthal_modes(self):
+        """The descent reaches E = (w_x + w_y + w_z)/2 = 2 in a trap with w_y = 2.
+
+        In an axisymmetric trap the m != 0 channels stay empty, so their radial
+        operators are never tested end to end. Here the cos(2 phi) part of the
+        potential populates m = +-2 (and beyond), and 8 azimuthal points
+        resolve it. Two fixture assertions keep the test from going vacuous: the
+        seed must be away from the answer (2.21), so the descent has work to do,
+        and the result must carry real m != 0 weight. A correct solver lands at
+        1.97, limited by the O(dr^2) radial stencil; giving every channel the m = 0
+        operator lands at 71, and a missing update step at 2.21.
+        """
+        n_phi = 8
+        r, _, _, kz, m_modes, dr, dphi, dz, (gr, gphi, gz) = cyl.init_grid(
+            5.0, -4.0, 4.0, self.n_r, n_phi, self.n_z, 'cpu')
+        grid = (r, kz, m_modes, dr, dphi, dz)
+        gx, gy = gr * torch.cos(gphi), gr * torch.sin(gphi)
+        elliptical = 0.5 * (gx ** 2 + 4.0 * gy ** 2 + gz ** 2)
+
+        seed = cyl.normalize(torch.exp(-(elliptical - elliptical.min())).to(torch.cdouble),
+                             r, dr, dphi, dz)
+        self.assertGreater(self._total_energy(seed, elliptical, grid) - 2.0, 0.1,
+                           msg="fixture: the seed must not already be the ground state")
+
+        psi, log = self._solve(self._system(
+            elliptical, Grid_resolution=[self.n_r, n_phi, self.n_z]))
+        _assert_converged(self, log)
+
+        weight = torch.fft.fft(psi, dim=1, norm="ortho").abs().pow(2).sum(dim=(0, 2))
+        nonzero_m = float(weight[1:].sum() / weight.sum())
+        self.assertGreater(nonzero_m, 1e-3,
+                           msg="fixture: the state must populate the m != 0 channels")
+        self.assertAlmostEqual(self._total_energy(psi, elliptical, grid), 2.0, delta=0.05)
 
     def test_negative_chemical_potential_still_converges(self):
         """A trap shifted down by a constant converges to the same state.
@@ -659,7 +858,8 @@ class TestCylindricalConvergence(unittest.TestCase):
         offset only rescales the global phase.
         """
         offset = self.harmonic - 6.0
-        psi, _ = self._solve(self._system(offset))
+        psi, log = self._solve(self._system(offset))
+        _assert_converged(self, log)
         mu = cyl.calculate_chemical_potential(
             psi, offset, 0.0, self.r, self.dr, self.dphi, self.dz, self.kz, self.m_modes)
         self.assertLess(mu, 0.0)
@@ -678,11 +878,17 @@ class TestCylindricalConvergence(unittest.TestCase):
     def test_state_stays_axisymmetric_for_an_axisymmetric_trap(self):
         """An axisymmetric trap gives a state with no azimuthal structure.
 
-        Every phi slice must match the first to 1e-8: the m != 0 channels are
-        driven only by the potential, so any variation here means the azimuthal
-        transform has leaked between modes.
+        Every phi slice must match the first to 1e-8. The seed and the trap both
+        live in m = 0, so any variation here means the kinetic step has moved
+        weight between azimuthal channels, e.g. by applying the per-mode radial
+        operators in phi space rather than mode space.
+
+        It cannot see a wrong radial operator *within* a channel: that changes
+        the profile but not its symmetry. The analytic-energy and
+        elliptical-trap tests above cover that.
         """
-        psi, _ = self._solve(self._system(self.harmonic))
+        psi, log = self._solve(self._system(self.harmonic))
+        _assert_converged(self, log)
         for j in range(1, self.n_phi):
             self.assertLess(float((torch.abs(psi[:, j, :]) - torch.abs(psi[:, 0, :])).abs().max()),
                             1e-8)

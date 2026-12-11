@@ -281,7 +281,10 @@ class CylindricalGroundState:
                 \left(\frac{15\,u}{4\pi}\right)^{2/5},
 
         then refines it with :meth:`steepest_descent` until the residual norm
-        drops below ``1e-5`` or the relative energy change vanishes. Stability
+        drops below ``1e-5``. The loop also stops if the relative energy change
+        vanishes, since the descent can then make no further progress, but
+        with the residual still above target that is reported as
+        non-convergence, like reaching ``max_iterations``. Stability
         of the explicit gradient flow requires a step well below the square of
         the smallest spacing, hence
         :math:`\Delta\tau = 0.05\,\min(\mathrm{d}r, \mathrm{d}z)^2`, halved
@@ -409,7 +412,17 @@ class CylindricalGroundState:
                     f"\t{dtau:10.3e}\t{tol_value:10.3e}"
                 )
 
-            if tol_value < 1e-5 or test_e == 0:
+            if tol_value < 1e-5:
+                done = True
+            elif test_e == 0:
+                # The descent can make no further progress, but a residual above
+                # target means the state is not an eigenstate: report it rather
+                # than let a stall pass for convergence.
+                print(
+                    f"Ground state did not converge: the energy stopped changing at "
+                    f"iteration {iteration} with the residual at {tol_value:.3e} "
+                    f"(target 1e-5). Writing the current state."
+                )
                 done = True
             elif iteration >= max_iterations:
                 print(
