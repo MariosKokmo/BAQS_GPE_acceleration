@@ -105,10 +105,9 @@ class GPELibrary:
         r"""
         Build a momentum axis in FFT (wrapped) ordering.
 
-        Indices :math:`0 \ldots n/2 - 1` carry the positive momenta and
-        :math:`n/2 \ldots n-1` the negative ones, matching the layout of
-        :func:`torch.fft.fftn`, so the axis can multiply a transformed field
-        directly.
+        Frequencies start at zero and wrap to negative values at index
+        ``(n + 1) // 2``, matching :func:`torch.fft.fftn`. Odd lengths retain
+        the highest positive mode. Even lengths use a negative Nyquist mode.
 
         Args:
             n (int): Number of grid points.
@@ -119,7 +118,7 @@ class GPELibrary:
             torch.Tensor: The axis, of shape ``(n,)`` and dtype ``float64``.
         """
         k = torch.arange(n, dtype=torch.float64, device=device)
-        k[n // 2:] -= n
+        k[(n + 1) // 2:] -= n
         return float(dp) * k
 
     @staticmethod
@@ -1334,7 +1333,8 @@ class GPE3DLibrary(GPELibrary):
             torch.Tensor: Real phase tensor of shape ``(n1, n2, n3)``.
 
         Raises:
-            ValueError: If ``axis`` is not ``1``, ``2`` or ``3``.
+            ValueError: If ``axis`` is not ``1``, ``2`` or ``3``, or if ``positions``
+                and ``charges`` have different lengths.
 
         Note:
             ``atan2`` is defined everywhere, including at
@@ -1342,6 +1342,11 @@ class GPE3DLibrary(GPELibrary):
         """
         if axis not in (1, 2, 3):
             raise ValueError(f"axis must be 1, 2, or 3; got {axis}")
+        if len(positions) != len(charges):
+            raise ValueError(
+                f"Expected one charge per vortex line, got {len(positions)} "
+                f"positions and {len(charges)} charges."
+            )
 
         gx = x1.to(device=device, dtype=torch.float64).reshape(n1, 1, 1).expand(n1, n2, n3)
         gy = x2.to(device=device, dtype=torch.float64).reshape(1, n2, 1).expand(n1, n2, n3)

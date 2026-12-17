@@ -1,9 +1,8 @@
 """Physics-level tests for the Cartesian GPE library.
 
-Where ``test_gpe_library.py`` checks shapes, dtypes and argument handling, this
-module pins the *numbers*: energies against closed-form harmonic-oscillator
-results, the split-step propagator against norm conservation, and the SGPE
-against the reservoir behaviour it is supposed to produce.
+These tests complement the operator checks in test_gpe_library.py with
+analytical energies, long-time integration, reservoir coupling, thermal
+noise and vortex dynamics.
 
 Several of these are regressions for defects that produced plausible-looking
 but wrong output rather than an exception — a kinetic energy that silently
@@ -13,11 +12,13 @@ that cancelled three-body losses.
 """
 import sys
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
 
-sys.path.append('.')
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.library.common_utils import CommonUtils as cu
 from src.library.gpe_library import GPELibrary as gpe
@@ -162,15 +163,17 @@ class TestEnergyAllocation(HarmonicFixture):
                                float(from_grids['e_kin'].real), places=12)
 
     def test_interaction_energy_scales_linearly_with_u(self):
-        """The interaction energy is proportional to u at fixed density.
+        """The normalized Gaussian gives E_int = u / (2 (2*pi)^(3/2)).
 
-        The mean-field term is u|psi|^4/2, so tripling u must triple it exactly --
-        linear, not quadratic.
+        Its absolute value catches a missing factor of one half or a zero
+        interaction term. Tripling the coupling then checks linearity.
         """
         one = gpe.calculate_energy_allocation(
             self.psi, self.V, (self.p1, self.p2, self.p3), self.d_x, u=1.0)
         three = gpe.calculate_energy_allocation(
             self.psi, self.V, (self.p1, self.p2, self.p3), self.d_x, u=3.0)
+        expected = 0.5 / (2 * np.pi)**1.5
+        self.assertAlmostEqual(float(one['e_int'].real), expected, places=9)
         self.assertAlmostEqual(3 * float(one['e_int'].real),
                                float(three['e_int'].real), places=12)
 
@@ -265,12 +268,12 @@ class TestChemicalPotential(HarmonicFixture):
 
 class TestModGradPsiComplex(HarmonicFixture):
     def test_plane_wave_gradient_is_the_wavenumber(self):
-        """|∇ e^{ikx}| = |k| — zero if only the real part of ∂ψ is kept."""
+        """The gradient magnitude stays constant as a complex plane wave rotates."""
         gx = self.space_grid[0]
         k = float(self.p1[2])
         psi = torch.exp(1j * k * gx).to(torch.cdouble)
         grad = gpe.mod_grad_psi(psi, (self.p1, self.p2, self.p3))
-        self.assertTrue(torch.allclose(grad, torch.full_like(grad, abs(k)), atol=1e-9))
+        torch.testing.assert_close(grad, torch.full_like(gx, abs(k)), atol=1e-12, rtol=0)
 
     def test_matches_the_analytic_gradient_of_a_real_gaussian(self):
         """|grad exp(-r^2/2)| = r exp(-r^2/2) on the interior of the box.
@@ -289,7 +292,7 @@ class TestModGradPsiComplex(HarmonicFixture):
         """The gradient is the same whether momentum axes or meshgrids are passed."""
         from_axes = gpe.mod_grad_psi(self.psi, (self.p1, self.p2, self.p3))
         from_grids = gpe.mod_grad_psi(self.psi, self.p_grid)
-        self.assertTrue(torch.allclose(from_axes, from_grids, atol=1e-14))
+        torch.testing.assert_close(from_axes, from_grids, atol=1e-14, rtol=0)
 
     def test_result_is_non_negative_everywhere(self):
         """The returned quantity is a magnitude, so it is never negative.
@@ -395,12 +398,14 @@ class TestSGPEStep(HarmonicFixture):
         self.assertLess(self.norm_of(self._run(self.mu_gs - 0.5)), 0.95)
 
     def test_ground_state_is_a_fixed_point_at_its_own_mu(self):
-        """At mu equal to the state's own chemical potential nothing happens.
+        """At equilibrium both the norm and the complex ground state stay fixed.
 
-        This is the balance point between the two tests above: damping neither
-        grows nor shrinks the state, so 400 steps leave the norm at 1.
+        In the reservoir frame the ground-state phase is stationary. Allow
+        for the finite splitting error accumulated over 400 steps.
         """
-        self.assertAlmostEqual(self.norm_of(self._run(self.mu_gs)), 1.0, delta=1e-3)
+        actual = self._run(self.mu_gs)
+        self.assertAlmostEqual(self.norm_of(actual), 1.0, delta=1e-3)
+        torch.testing.assert_close(actual, self.psi, atol=1e-5, rtol=0)
 
     def test_growth_is_monotonic_in_mu(self):
         """The further the reservoir sits above the state's own mu, the more
@@ -423,13 +428,20 @@ class TestSGPEStep(HarmonicFixture):
         self.assertLess(float((torch.abs(low) ** 2 - torch.abs(high) ** 2).abs().max()), 1e-12)
 
     def test_zero_damping_reduces_to_unitary_evolution(self):
-        """With gamma = 0 the SGPE step is the ordinary unitary propagator.
+        """Zero damping reproduces GPE dynamics in the reservoir phase frame.
 
-        The damping is the whole of the non-unitarity, so its absence must restore
-        norm conservation to nine places.
+        Boost the state so an identity map would conserve norm but fail the
+        field comparison. Subtracting mu adds a global exp(i mu t) phase.
         """
-        psi = self._run(self.mu_gs, steps=100, gamma=0.0)
-        self.assertAlmostEqual(self.norm_of(psi), 1.0, places=9)
+        dt, steps = 0.005, 100
+        initial = self.psi * torch.exp(1j * self.p1[2] * self.space_grid[0])
+        actual, expected = initial.clone(), initial.clone()
+        for _ in range(steps):
+            actual = gpe.sgpe_step(actual, self.V, self.mu_gs, 0.0, dt, self.p_sq, self.d_x)
+            expected = gpe.split_step_step(expected, self.V, dt, self.p_sq, self.d_x)
+        self.assertAlmostEqual(self.norm_of(actual), 1.0, places=9)
+        expected *= np.exp(1j * self.mu_gs * steps * dt)
+        torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
 
     def test_damping_lowers_the_energy_of_an_excited_state(self):
         """Damping removes energy from a state that is not the ground state.
@@ -451,6 +463,10 @@ class TestSGPEStep(HarmonicFixture):
 
 
 class TestThermalNoise(HarmonicFixture):
+    def setUp(self):
+        """Restore the CPU generator after each reproducible noise experiment."""
+        self.addCleanup(torch.set_rng_state, torch.get_rng_state())
+
     def test_satisfies_the_fluctuation_dissipation_relation(self):
         """The noise variance is 2*gamma*kT*dtau/d_x, averaged over 60 draws.
 
@@ -459,7 +475,7 @@ class TestThermalNoise(HarmonicFixture):
         The 5% tolerance is the sampling error of the ensemble used here.
         """
         gamma, kT, dtau = 0.05, 2.0, 0.01
-        torch.manual_seed(11)
+        torch.random.default_generator.manual_seed(11)
         shape = (16, 16, 16)
         samples = torch.stack([
             gpe.generate_thermal_noise(shape, gamma, kT, dtau, self.d_x, 'cpu')
@@ -474,9 +490,9 @@ class TestThermalNoise(HarmonicFixture):
         Both draws use the same seed, so the ratio is exact rather than
         statistical: the same random numbers are scaled by sqrt(kT).
         """
-        torch.manual_seed(2)
+        torch.random.default_generator.manual_seed(2)
         cold = gpe.generate_thermal_noise((24, 24, 24), 0.05, 1.0, 0.01, self.d_x, 'cpu')
-        torch.manual_seed(2)
+        torch.random.default_generator.manual_seed(2)
         hot = gpe.generate_thermal_noise((24, 24, 24), 0.05, 4.0, 0.01, self.d_x, 'cpu')
         self.assertAlmostEqual(float(hot.abs().max() / cold.abs().max()), 2.0, places=10)
 
@@ -486,7 +502,7 @@ class TestThermalNoise(HarmonicFixture):
         A complex noise built from one random field would correlate them, which
         would bias the phase of the state it is added to.
         """
-        torch.manual_seed(4)
+        torch.random.default_generator.manual_seed(4)
         noise = gpe.generate_thermal_noise((32, 32, 32), 0.05, 1.0, 0.01, self.d_x, 'cpu')
         correlation = float(torch.mean(noise.real * noise.imag)
                             / (noise.real.std() * noise.imag.std()))
@@ -498,20 +514,21 @@ class TestThermalNoise(HarmonicFixture):
         self.assertEqual(float(noise.abs().max()), 0.0)
 
     def test_projection_removes_modes_above_the_cutoff(self):
-        """With e_cut set, every mode above the cutoff is exactly zero.
+        """Projection preserves every allowed Fourier coefficient and rejects the rest.
 
-        The projection is what keeps the classical field restricted to the
-        low-energy modes it describes; the second assertion confirms the surviving
-        modes were not zeroed along with them.
+        Reuse the same noise realization so attenuation or removal of any
+        low-energy mode is visible in the complex spectrum.
         """
-        torch.manual_seed(6)
-        shape = (self.n, self.n, self.n)
-        projected = gpe.generate_thermal_noise(
-            shape, 0.05, 1.0, 0.01, self.d_x, 'cpu', p_sq=self.p_sq, e_cut=2.0)
-        spectrum = torch.fft.fftn(projected, norm='forward')
-        above_cutoff = spectrum[0.5 * self.p_sq > 2.0]
-        self.assertLess(float(above_cutoff.abs().max()), 1e-12)
-        self.assertGreater(float(spectrum.abs().max()), 0.0)
+        args = ((self.n,) * 3, 0.05, 1.0, 0.01, self.d_x, 'cpu')
+        torch.random.default_generator.manual_seed(6)
+        plain = gpe.generate_thermal_noise(*args)
+        torch.random.default_generator.manual_seed(6)
+        projected = gpe.generate_thermal_noise(*args, p_sq=self.p_sq, e_cut=2.0)
+        expected = torch.fft.fftn(plain, norm='forward')
+        expected[0.5 * self.p_sq > 2.0] = 0
+        actual = torch.fft.fftn(projected, norm='forward')
+        self.assertGreater(float(expected.abs().max()), 0.0)
+        torch.testing.assert_close(actual, expected, atol=1e-12, rtol=0)
 
     def test_no_projection_without_p_sq(self):
         """e_cut alone does nothing: the projection needs the momentum grid.
@@ -519,9 +536,9 @@ class TestThermalNoise(HarmonicFixture):
         Both draws share a seed, so an applied projection would show up as a
         difference rather than as a differently-shaped random field.
         """
-        torch.manual_seed(8)
+        torch.random.default_generator.manual_seed(8)
         plain = gpe.generate_thermal_noise((8, 8, 8), 0.05, 1.0, 0.01, self.d_x, 'cpu')
-        torch.manual_seed(8)
+        torch.random.default_generator.manual_seed(8)
         cutoff_only = gpe.generate_thermal_noise((8, 8, 8), 0.05, 1.0, 0.01, self.d_x,
                                                  'cpu', e_cut=1.0)
         self.assertTrue(torch.equal(plain, cutoff_only))
@@ -531,9 +548,9 @@ class TestCrossSectionLine(unittest.TestCase):
     """The snapshot buffer is allocated as (shots, n1), so axis=1 must be n1 long."""
 
     def setUp(self):
-        torch.manual_seed(0)
         self.n1, self.n2, self.n3 = 8, 4, 6
-        self.psi = torch.randn(self.n1, self.n2, self.n3, dtype=torch.cdouble)
+        self.psi = torch.randn(self.n1, self.n2, self.n3, dtype=torch.cdouble,
+                               generator=torch.Generator().manual_seed(0))
 
     def test_axis_one_returns_a_profile_along_x(self):
         """axis=1 integrates out y at the z midplane, giving an n1-long profile."""
@@ -713,8 +730,9 @@ class TestVelocity3D(HarmonicFixture):
         k = float(self.p1[2])
         psi = torch.exp(1j * k * gx).to(torch.cdouble)
         v1, v2, v3 = gpe3d.calculate_velocity3D(psi, self.p_grid)
-        self.assertAlmostEqual(float(torch.mean(v1)), k, places=8)
-        self.assertAlmostEqual(float(torch.mean(v2)), 0.0, places=8)
+        torch.testing.assert_close(v1, torch.full_like(gx, k), atol=1e-12, rtol=0)
+        for transverse in (v2, v3):
+            torch.testing.assert_close(transverse, torch.zeros_like(gx), atol=1e-12, rtol=0)
 
     def test_dilute_tail_does_not_produce_huge_velocities(self):
         """`density > 0` is essentially never false in floating point, so the
@@ -851,18 +869,20 @@ class TestVelocity2DPlane(HarmonicFixture):
     """calculate_velocity2D takes the wavefunction, not its phase."""
 
     def test_plane_wave_along_x(self):
-        """A wave along x gives speed |k| everywhere, directed along +x.
+        """Recover the signed x velocity at every point for both flow directions.
 
-        The routine returns a magnitude and an in-plane angle; an angle of zero
-        points along +x, which is what the sine assertion pins.
+        Checking both components distinguishes angles zero and pi, whose
+        sines vanish for opposite directions of travel.
         """
         gx = self.space_grid[0]
-        k = float(self.p1[3])
-        mod, angle = gpe2d.calculate_velocity2D(
-            torch.exp(1j * k * gx).to(torch.cdouble), self.p_grid)
-        self.assertTrue(torch.allclose(mod, torch.full_like(mod, abs(k)), atol=1e-9))
-        # flow is along +x, so the in-plane direction is zero
-        self.assertLess(float(torch.sin(angle).abs().max()), 1e-9)
+        for k in (float(self.p1[3]), float(self.p1[-3])):
+            with self.subTest(k=k):
+                speed, angle = gpe2d.calculate_velocity2D(torch.exp(1j * k * gx), self.p_grid)
+                torch.testing.assert_close(speed, torch.full_like(gx, abs(k)), atol=1e-12, rtol=0)
+                torch.testing.assert_close(speed * angle.cos(), torch.full_like(gx, k),
+                                           atol=1e-12, rtol=0)
+                torch.testing.assert_close(speed * angle.sin(), torch.zeros_like(gx),
+                                           atol=1e-12, rtol=0)
 
     def test_plane_wave_along_z_is_the_second_in_plane_component(self):
         """The model plane is x–z, so a z-dependent phase must register and a
@@ -873,10 +893,10 @@ class TestVelocity2DPlane(HarmonicFixture):
             torch.exp(1j * k * gz).to(torch.cdouble), self.p_grid)
         mod_y, _ = gpe2d.calculate_velocity2D(
             torch.exp(1j * k * gy).to(torch.cdouble), self.p_grid)
-        self.assertTrue(torch.allclose(mod_z, torch.full_like(mod_z, abs(k)), atol=1e-9))
+        torch.testing.assert_close(mod_z, torch.full_like(gz, abs(k)), atol=1e-12, rtol=0)
         self.assertLess(float(mod_y.abs().max()), 1e-9)
         # flow along +z is a quarter turn from +x
-        self.assertAlmostEqual(float(angle_z.mean()), np.pi / 2, places=6)
+        torch.testing.assert_close(angle_z, torch.full_like(gz, np.pi / 2), atol=1e-12, rtol=0)
 
     def test_agrees_with_the_three_dimensional_routine(self):
         """The 2-D speed is the x-z magnitude of the 3-D velocity.
@@ -1060,8 +1080,7 @@ class TestExtractPhase(unittest.TestCase):
         The two agree everywhere the old form was defined; the tests below cover
         the nodes, where it was not.
         """
-        torch.manual_seed(0)
-        psi = torch.randn(6, 5, 4, dtype=torch.cdouble)
+        psi = torch.randn(6, 5, 4, dtype=torch.cdouble, generator=torch.Generator().manual_seed(0))
         legacy = torch.imag(torch.log(psi / torch.sqrt(torch.abs(psi) ** 2)))
         self.assertTrue(torch.allclose(cu.extract_phase(psi), legacy, atol=1e-12))
 
@@ -1078,8 +1097,8 @@ class TestExtractPhase(unittest.TestCase):
 
     def test_is_wrapped_to_the_principal_branch(self):
         """Every value lies in (-pi, pi]."""
-        torch.manual_seed(1)
-        phase = cu.extract_phase(torch.randn(500, dtype=torch.cdouble))
+        rng = torch.Generator().manual_seed(1)
+        phase = cu.extract_phase(torch.randn(500, dtype=torch.cdouble, generator=rng))
         self.assertLessEqual(float(phase.max()), np.pi)
         self.assertGreater(float(phase.min()), -np.pi - 1e-12)
 
@@ -1095,7 +1114,7 @@ class TestExtractPhase(unittest.TestCase):
 
     def test_output_is_real(self):
         """The extracted phase is a real tensor, not a complex one."""
-        psi = torch.randn(4, 4, dtype=torch.cdouble)
+        psi = torch.randn(4, 4, dtype=torch.cdouble, generator=torch.Generator().manual_seed(2))
         self.assertFalse(torch.is_complex(cu.extract_phase(psi)))
 
 
