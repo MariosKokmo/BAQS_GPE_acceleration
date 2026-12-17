@@ -450,9 +450,8 @@ class GPELibrary:
                 + \mathrm{Im}(\partial_i \psi)^{2}.
 
         The derivative of a complex field is itself complex, so both parts
-        count. Keeping only the real part (as an earlier version did)
-        understates the kinetic energy of any state carrying phase structure —
-        vortices, solitons, or simply a state undergoing real-time evolution.
+        count. Keeping only the real part understates the gradient of a
+        state carrying phase structure, such as a vortex or a moving soliton.
 
         Works for 1-, 2- and 3-D fields. ``p_axes`` may be either 1-D momentum
         axes or full meshgrids (see :meth:`_broadcast_momentum_axes`), and the
@@ -509,6 +508,14 @@ class GPELibrary:
             e_\mathrm{int} = \frac{u}{2}\int \lvert \psi \rvert^{4}\,
                 \mathrm{d}V
 
+        For the discrete kinetic energy, Parseval's identity with an
+        orthonormal FFT gives
+        :math:`e_\mathrm{kin} = \tfrac{\mathrm{d}V}{2}
+        \sum_{\mathbf p} p^2 |\widehat{\psi}(\mathbf p)|^2`.
+        This uses the same kinetic operator as :meth:`p_evolution`.
+        The first derivative in :meth:`mod_grad_psi` suppresses the Nyquist
+        bin on even grids, whereas the kinetic operator retains that bin.
+
         Every term is an integral over the grid, so each sum carries the cell
         volume ``d_x``; :math:`\psi` is normalised as
         :math:`\mathrm{d}V \sum \lvert\psi\rvert^2 = 1`. Omitting it would make
@@ -528,17 +535,24 @@ class GPELibrary:
             ``'E_total'``, in units of :math:`\hbar\omega_\mathrm{ho}`.
 
         Raises:
-            ValueError: If ``"u"`` is not supplied.
+            ValueError: If ``"u"`` is missing or the field has fewer than one
+                or more than three dimensions.
         """
         if 'u' not in parameters:
             raise ValueError("calculate_energy_allocation requires the interaction strength 'u'")
         u = parameters['u']
 
+        if psi.dim() not in (1, 2, 3):
+            raise ValueError(f"psi must be 1-, 2- or 3-dimensional; got {psi.dim()} dimensions")
+
+        # An orthonormal FFT preserves the discrete sum of squared amplitudes.
+        axes = GPELibrary._broadcast_momentum_axes(p_grid, psi.dim())
+        p_sq = sum(p.square() for p in axes)
+        spectrum = torch.fft.fftn(psi, norm='ortho')
+        e_kin = 0.5 * d_x * torch.sum(p_sq * spectrum.abs().square())
+
         potential = Vext.real if torch.is_complex(Vext) else Vext
         density = torch.abs(psi) ** 2
-        grad_sq = GPELibrary.mod_grad_psi(psi, p_grid) ** 2
-
-        e_kin = 0.5 * torch.sum(grad_sq) * d_x
         e_pot = torch.sum(potential * density) * d_x
         e_int = 0.5 * u * torch.sum(density ** 2) * d_x
         E_total = e_kin + e_pot + e_int
@@ -1088,8 +1102,7 @@ class GPE2DLibrary(GPELibrary):
                 ``x3``).
             greyness (list[float], optional): Grey-soliton angle
                 :math:`\alpha` for each soliton, in radians. ``0`` is black
-                (the default); values up to :math:`\pi/2` make the soliton
-                progressively greyer and faster.
+                (the default). The allowed range is :math:`0 \leq \alpha < \pi/2`.
             device (torch.device, optional): Device for the output tensor.
 
         Returns:
@@ -1097,8 +1110,9 @@ class GPE2DLibrary(GPELibrary):
             multiplied element-wise with the wavefunction.
 
         Raises:
-            ValueError: If the per-soliton lists have inconsistent lengths, or
-                if an axis is neither ``1`` nor ``3``.
+            ValueError: If list lengths differ, an axis is invalid, a position
+                is nonfinite, a width is nonfinite or nonpositive, or a
+                greyness angle falls outside :math:`[0, \pi/2)`.
         """
         n_solitons = len(positions)
         if greyness is None:
@@ -1111,6 +1125,14 @@ class GPE2DLibrary(GPELibrary):
                     f"soliton '{name}' has {len(values)} entries but there are "
                     f"{n_solitons} positions"
                 )
+
+        for i, (pos, width, angle) in enumerate(zip(positions, widths, greyness)):
+            if not np.isfinite(pos):
+                raise ValueError(f"Soliton {i} position must be finite")
+            if not np.isfinite(width) or width <= 0:
+                raise ValueError(f"Soliton {i} width must be finite and positive")
+            if not 0 <= angle < np.pi / 2:
+                raise ValueError(f"Soliton {i} greyness must be in [0, pi/2)")
 
         # Build 3-D coordinate grids (only the two relevant axes matter)
         grid_x1 = x1.to(device=device, dtype=torch.float64)

@@ -462,9 +462,9 @@ class TestCartesianConvergence(_StoppingCriteriaTests, unittest.TestCase):
         The virial identity holds for any stationary state of a harmonic trap
         with contact interactions, so it checks the outcome of a descent with
         real work to do (a few hundred iterations from the Thomas-Fermi seed)
-        without needing a closed-form answer. The energies come from the
-        gradient form in calculate_energy_allocation, not from the solver's own
-        operator. On this grid a correct solver leaves a residual of about
+        without needing a closed-form answer. The energy diagnostic evaluates
+        the kinetic term in Fourier space. On this grid a correct solver
+        leaves a residual of about
         0.4 % of E, while a missing update step or a wrong kinetic prefactor
         leaves 20 % or more.
         """
